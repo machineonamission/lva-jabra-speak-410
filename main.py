@@ -30,11 +30,14 @@ log = logging.info
 LVA_WS_URL = os.getenv("LVA_WS_URL", "ws://127.0.0.1:6055")
 
 JABRA_VENDOR = 0x0B0E
-JABRA_PRODUCT = 0x0412
+# DO NOT filter by product ID: the Speak 410 exists in multiple hardware
+# revisions with different USB product IDs (0x0412 and others), and a
+# product filter silently breaks on the units that don't match. Enumerate by
+# vendor (GN Netcom) only — this repo's tested units are Speak 410s.
 
 
 def find_device_paths() -> list[bytes]:
-    return [d["path"] for d in hid.enumerate(JABRA_VENDOR, JABRA_PRODUCT)]
+    return [d["path"] for d in hid.enumerate(JABRA_VENDOR)]
 
 
 def wait_for_device_paths() -> list[bytes]:
