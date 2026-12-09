@@ -2,7 +2,6 @@ import asyncio
 import re
 import shutil
 import time
-import traceback
 from enum import IntFlag, Enum
 
 import websockets
@@ -30,9 +29,17 @@ if vol_ctrl not in ["pipewire", "lva"]:
     vol_ctrl = None
 
 print(hid.enumerate())
-
-
 # USAGE_PAGE = 11
+
+devices = []
+for device in hid.enumerate(JABRA_VENDOR):
+    serial = device['serial_number']
+    print(f"Found {device['product_string']} serial number: {serial}")
+    devices.append(device['path'])
+
+if len(devices) == 0:
+    # print("NO JABRA ALERT WAAAAA")
+    raise Exception("no jabra speak 410 found!")
 
 
 class Telephony(IntFlag):
@@ -58,14 +65,14 @@ class LEDs(IntFlag):
     ring = 1 << 3
     hold = 1 << 4
     microphone = 1 << 5
-    # marked telephony and not LED, probably why it's a dupe of ring
+    # Marked telephony and not LED, probably why it's a dupe of ring
     ringer = 1 << 6
 
 
 class Volume(IntFlag):
     vol_down = 1 << 0
     vol_up = 1 << 1
-    # does this ever trigger? might be a host -> device only thing?
+    # Does this ever trigger? might be a host -> device only thing?
     mute = 1 << 2
 
 
@@ -86,7 +93,7 @@ class LVAEvent(str, Enum):
     THINKING = "thinking"
     TTS_SPEAKING = "tts_speaking"
     TTS_FINISHED = "tts_finished"
-    ERROR = "error"
+    PIPELINE_ERROR = "pipeline_error"
     IDLE = "idle"
     MUTED = "muted"
     TIMER_TICKING = "timer_ticking"
@@ -96,36 +103,29 @@ class LVAEvent(str, Enum):
     VOLUME_CHANGED = "volume_changed"
     VOLUME_MUTED = "volume_muted"
     ZEROCONF = "zeroconf"
+    DISCONNECTED = "disconnected"
 
 
 class LVACommand(str, Enum):
     """Commands accepted from peripheral clients."""
 
     START_LISTENING = "start_listening"
-    STOP_LISTENING = "stop_listening"
     MUTE_MIC = "mute_mic"
     UNMUTE_MIC = "unmute_mic"
     VOLUME_UP = "volume_up"
     VOLUME_DOWN = "volume_down"
     STOP_TIMER_RINGING = "stop_timer_ringing"
     STOP_MEDIA_PLAYER = "stop_media_player"
-    STOP_SPEAKING = "stop_speaking"
+    STOP_PIPELINE = "stop_pipeline"
 
 
 class JabraSpeak:
-    loop: asyncio.Task
-
     def __init__(self, path):
         self.path = path
         self.device = hid.device()
         self.device.open_path(self.path)
         # we can do thread fuckery to make this work
         self.device.set_nonblocking(True)
-
-    def close(self):
-        if self.loop:
-            self.loop.cancel()
-        self.device.close()
 
     async def read(self):
         while True:
@@ -145,8 +145,6 @@ class JabraSpeak:
                 raise
             except Exception as e:
                 print("fatal error in jabra loop: ", e)
-                traceback.print_exc()
-
                 await asyncio.sleep(1)
 
     async def write(self, button_state: LEDs):
@@ -161,18 +159,22 @@ class JabraSpeak:
             # print(f"last event: {last_jabra_write.name}")
             if isinstance(event, Telephony):
                 if (
-                        # hangup while talking
+                        # Hangup pressed during TTS playback
                         ((event & Telephony.flash) and last_jabra_write == LEDState.partial_flash)
-                        # hangup while listening
+                        # Hangup pressed during active listening
                         or (event is None and last_jabra_write == LEDState.three_green)
-                        # hangup while flashing?? wtf is button 7????
+                        # button_7 (bit 11, undocumented in HID spec) fires when hangup is pressed
+                        # while LEDs are flashing — covers wake word detected, thinking, and timer
+                        # ringing states; acts as a catch-all hangup for active pipeline phases
                         or (event & Telephony.button_7)
                 ):
                     print("jabra to lva: hangup detected")
-                    await write_to_lva(LVACommand.STOP_TIMER_RINGING)
-                    await write_to_lva(LVACommand.STOP_SPEAKING)
-                    await write_to_lva(LVACommand.STOP_LISTENING)
-                # mute switch
+                    if current_state == LVAEvent.MEDIA_PLAYER_PLAYING:
+                        await write_to_lva(LVACommand.STOP_MEDIA_PLAYER)
+                    else:                    
+                        await write_to_lva(LVACommand.STOP_TIMER_RINGING)
+                        await write_to_lva(LVACommand.STOP_PIPELINE)
+                # Mute switch
                 elif event & Telephony.mute:
                     print("jabra to lva: mute toggle detected")
                     global muted
@@ -180,12 +182,15 @@ class JabraSpeak:
                         await set_mute(False)
                     else:
                         await set_mute(True)
-                # call button
+                # Call button pressed while LEDs are in default (idle) state.
+                # Guard against the device's known hardware quirk: it spuriously fires a
+                # hook_switch event immediately after unmuting, so off_mute_cooldown()
+                # gates the action on at least 1 second having elapsed since the last
+                # mute toggle before treating this as a genuine button press.
                 elif event & Telephony.hook_switch and last_jabra_write == LEDState.default:
-                    # damn thing fires the hook swicth when you unmUTE
                     if off_mute_cooldown():
                         print("jabra to lva: call button detected")
-                        # if lva is glitched and i dont update the state machine, it will absolutely crap out
+                        # If lva is glitched and i dont update the state machine, it will absolutely crap out
                         await write_to_jabra(LEDState.flashing)
 
                         await write_to_lva(LVACommand.START_LISTENING)
@@ -195,6 +200,9 @@ class JabraSpeak:
                 if not vol_ctrl:
                     print("ignoring volume command, env not set")
                     continue
+                if buttons_locked:
+                    print("ignoring volume command, buttons locked")
+                    continue                    
                 if event & Volume.vol_up:
                     print("jabra to lva: volume up detected")
                     match vol_ctrl:
@@ -218,44 +226,17 @@ class JabraSpeak:
                         await set_mute(True)
 
 
-# fixes a bug where it can get stuck on wakework detected
+# Fixes a bug where it can get stuck on wakeword detected
 async def listening_bodge():
     await asyncio.sleep(0.5)
     if current_state == LVAEvent.WAKE_WORD_DETECTED:
-        await write_to_lva(LVACommand.STOP_LISTENING)
+        await write_to_lva(LVACommand.STOP_PIPELINE)
         await write_to_jabra(LEDState.three_green)
 
 
 last_jabra_write: LEDs | LEDState = LEDState.default
 last_lva_write: LVACommand | None = None
-
-device_paths = {}
-devices: dict[str, JabraSpeak] = {}
-
-
-def discover(tg: asyncio.TaskGroup):
-    global devices, device_paths
-    new_device_paths = {}
-    for device in hid.enumerate(JABRA_VENDOR):
-        # serial = device['serial_number']
-        # print(f"Found {device['product_string']} serial number: {serial}")
-        new_device_paths[device['path']] = device
-
-    if len(new_device_paths) == 0:
-        # print("NO JABRA ALERT WAAAAA")
-        print("no jabra speak found!")
-    for path, device in device_paths.items():
-        if path not in new_device_paths:
-            print(f"Device removed: {device['product_string']} s/n {device['serial_number']} @ {path}")
-            devices[path].close()
-            del devices[path]
-    for path, device in new_device_paths.items():
-        if path not in device_paths:
-            print(f"New device: {device['product_string']} s/n {device['serial_number']} @ {path} ")
-            devices[path] = JabraSpeak(path)
-            devices[path].loop = tg.create_task(devices[path].readloop())
-    device_paths = new_device_paths
-
+devices = [JabraSpeak(d) for d in devices]
 
 last_mute = 0
 
@@ -268,10 +249,13 @@ async def write_to_jabra(state: LEDs | LEDState):
     print(f"to jabra: {state.name} {int(state):b}")
     global last_jabra_write
     last_jabra_write = state
-    return await asyncio.gather(*[d.write(state) for d in devices.values()])
+    return await asyncio.gather(*[d.write(state) for d in devices])
 
 
 async def write_to_lva(command: LVACommand, data: dict = None):
+    if buttons_locked:
+        print(f"to lva: buttons locked, ignoring {command}")
+        return    
     if lva_sock:
         global last_lva_write
         last_lva_write = command
@@ -302,17 +286,29 @@ async def set_mute(m: bool, write_lva: bool = True):
         await asyncio.gather(*commands)
 
 
-async def cool_error():
+async def pipeline_error():
     for _ in range(4):
         await write_to_jabra(LEDState.all_red)
         await asyncio.sleep(0.1)
         await write_to_jabra(LEDState.default)
         await asyncio.sleep(0.1)
 
+async def ha_disconnected():
+    """All surround leds blink repeatedly with red color to indicate disconnected state from LVA."""
+    while True:
+        await write_to_jabra(LEDState.all_red)
+        await asyncio.sleep(0.5)
+        await write_to_jabra(LEDState.default)
+        await asyncio.sleep(0.5)
 
 current_state: None | LVAEvent = None
 
 muted: bool = False
+
+buttons_locked: bool = False
+# Status handshake with LVA (see docs/peripheral_api/v1.md): own status and the status LVA reported
+peripheral_status: str = "starting"
+lva_status: None | str = None
 
 
 async def run_cmd(cmd: list[str]):
@@ -350,6 +346,28 @@ async def wpctl_vol(vol_mod: str):
         await run_cmd(["wpctl", "set-mute", pw_sink, "0"])
 
 
+def set_status(status: str):
+    """Remember the status of this peripheral (starting, started, connected, disconnected) and print a change."""
+    global peripheral_status
+    if status != peripheral_status:
+        print(f"Peripheral status: {peripheral_status} -> {status}")
+        peripheral_status = status
+
+
+async def report_status(websocket, status: str):
+    """Set the status of this peripheral and report it to LVA."""
+    set_status(status)
+    await websocket.send(json.dumps({"command": "peripheral_status", "data": {"status": status}}))
+
+
+def track_lva_status(status):
+    """Remember the status LVA reported and print a change."""
+    global lva_status
+    if status and status != lva_status:
+        print(f"LVA status: {status}")
+        lva_status = status
+
+
 async def wsloop():
     global lva_sock
     while True:
@@ -357,12 +375,27 @@ async def wsloop():
             async with websockets.connect(LVA_WS_URL) as websocket:
                 print(f"Connected to LVA at {LVA_WS_URL}")
                 lva_sock = websocket
+                # Status handshake: report started, register, then connected, so LVA
+                # knows when everything is registered.
+                await report_status(websocket, "started")
+                await websocket.send(json.dumps({"command": "register_button_lock"}))
+                await report_status(websocket, "connected")
                 while True:
                     data = await websocket.recv()
                     print(f"from lva: {data}")
                     json_data = json.loads(data)
+                    if json_data["event"] == "lva_status":
+                        track_lva_status(json_data["data"].get("status"))
+                        continue
                     if json_data["event"] == "snapshot":
+                        track_lva_status(json_data["data"].get("lva_status"))
                         await set_mute(json_data["data"]["muted"], write_lva=False)
+                        global buttons_locked
+                        buttons_locked = json_data["data"].get("button_controls_locked", False)
+                    elif json_data["event"] == "button_lock_changed":
+                        buttons_locked = json_data["data"].get("locked", False)
+                        print(f"Button controls {'locked' if buttons_locked else 'unlocked'}")
+                        continue                        
                     global current_state
                     try:
                         current_state = LVAEvent(json_data["event"])
@@ -379,8 +412,8 @@ async def wsloop():
                             await write_to_jabra(LEDState.partial_flash)
                         case LVAEvent.TTS_FINISHED:
                             await write_to_jabra(LEDState.default)
-                        case LVAEvent.ERROR:
-                            asyncio.create_task(cool_error())
+                        case LVAEvent.PIPELINE_ERROR:
+                            asyncio.create_task(pipeline_error())
                         case LVAEvent.IDLE:
                             await set_mute(False, write_lva=False)
                         case LVAEvent.MUTED:
@@ -399,14 +432,16 @@ async def wsloop():
                             pass
                         case LVAEvent.ZEROCONF:
                             pass
+                        case LVAEvent.DISCONNECTED:
+                            await write_to_jabra(ha_disconnected())
                         case event:
                             print(f"Unknown event: {event}")
         except asyncio.CancelledError:
             raise
         except Exception as e:
             print("fatal error in lva loop: ", e)
-            traceback.print_exc()
             lva_sock = None
+            set_status("disconnected")
             await asyncio.sleep(1)
 
 
@@ -470,28 +505,18 @@ async def mute_detect_bodge():
                 except ProcessLookupError:
                     pass
             print("fatal error in mute_detect_bodge: ", e)
-            traceback.print_exc()
             await asyncio.sleep(1)
-
-
-async def discover_loop(tg: asyncio.TaskGroup):
-    while True:
-        try:
-            discover(tg)
-        except asyncio.CancelledError:
-            raise
-        except Exception as e:
-            print("fatal exception in discover loop ", e, str(e.__traceback__))
-            traceback.print_exc()
-        await asyncio.sleep(1)
 
 
 async def main():
     async with asyncio.TaskGroup() as tg:
         # Spawn your infinite loops here
-        tg.create_task(discover_loop(tg))
         tg.create_task(wsloop())
         tg.create_task(mute_detect_bodge())
+
+        # tg.create_task(block_test())
+        for d in devices:
+            tg.create_task(d.readloop())
 
         # await asyncio.sleep(0.5)
         # await write_to_jabra(LEDs.microphone | LEDs.speaker)
