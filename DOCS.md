@@ -4,7 +4,7 @@
 
 Peripheral controller for the [Jabra Speak 410](https://www.jabra.com/business/speakerphones/jabra-speak-series/jabra-speak-410) USB speakerphone, running alongside the Linux Voice Assistant (LVA) container.
 
-The controller connects to the Jabra Speak 410 via USB HID, drives its LED ring to reflect the current assistant state, and maps its hardware buttons to LVA commands. It also optionally integrates with PipeWire for volume control and hardware mute detection.
+The controller connects to the Jabra Speak 410 via USB HID, drives its LED ring to reflect the current assistant state, and maps its hardware buttons to LVA commands over the [peripheral API](https://github.com/OHF-Voice/linux-voice-assistant/blob/main/docs/peripheral_api/readme.md).
 
 **Credit:** This integration was written by [@machineonamission](https://github.com/machineonamission). Source repository: [machineonamission/lva-jabra-speak-410](https://github.com/machineonamission/lva-jabra-speak-410).
 
@@ -18,7 +18,7 @@ The controller connects to the Jabra Speak 410 via USB HID, drives its LED ring 
 
 | Component | Details |
 |---|---|
-| Connection | USB (Vendor `0x0b0e`) |
+| Connection | USB (Vendor `0x0b0e`, Product `0x0412`) |
 | Microphone | 360° omni, enumerates as USB audio |
 | Speaker | Built-in 360° speaker |
 | LED ring | Integrated ring (state-driven via USB HID) |
@@ -41,7 +41,7 @@ The Jabra Speak 410 has an internal telephony state machine that maps LED patter
 | Muted | All red | Entire ring solid red |
 | Pipeline error | Red flash (×4) | Ring rapidly flashes red then returns to off |
 | Timer ringing | Flashing | Ring flashes |
-| No HA connection | Flashing | Ring flashes |
+| No LVA/HA connection | Red blink | Ring blinks red until the connection is back |
 
 > **Note:** The Jabra Speak 410 is a telephony device with a fixed firmware state machine. The LED patterns are constrained by its HID protocol — custom per-pixel colours are not possible.
 
@@ -50,7 +50,7 @@ The Jabra Speak 410 has an internal telephony state machine that maps LED patter
 ## Button behaviour
 
 ### Call button
-Context action — starts listening when idle; dismissed by hang-up gesture during active pipeline.
+Starts listening when idle (sends `start_listening`).
 
 ### Hang-up / flash button
 | Current state | Command sent |
@@ -60,12 +60,12 @@ Context action — starts listening when idle; dismissed by hang-up gesture duri
 | Music / media playing | `stop_media_player` |
 
 ### Volume Up/Down buttons
-Controlled by `VOLUME_CONTROL` setting (see configuration). The controller can either adjust the PipeWire sink volume directly, or send `volume_up` / `volume_down` commands to LVA.
+Send `volume_up` / `volume_down` to LVA on every press (step size: LVA's `--peripheral-volume-step`, default 5 %). With LVA started with `--enable-volume-hardware-sync 1` ([PR #726](https://github.com/OHF-Voice/linux-voice-assistant/pull/726)), that volume **is** the PipeWire sink volume — synced in both directions, so a change from LVA, Home Assistant, or the Jabra itself all agree. Without the flag the buttons just set LVA's internal volume.
 
 ### Mute button
-Togges microphone mute. Sends `mute_mic` when unmuted, `unmute_mic` when muted.
+Toggles microphone mute (sends `mute_mic` / `unmute_mic`).
 
-> **Mute button caveat:** The Jabra Speak 410 does not expose the mute button state over HID when not in an active call. The controller detects mute by reading the raw audio stream from PipeWire — all-zero audio indicates hardware mute has engaged. This requires PipeWire to be exposed to the container (see installation).
+> **Mute button caveat:** The Jabra Speak 410 only reports the mute button over HID while it believes it is in an active call (after the call button has been pressed). When the device is idle, a mute press is simply not observable — this is a firmware limitation. The LED mute state is mirrored from LVA regardless.
 
 ### Disabling button controls from Home Assistant
 
@@ -74,16 +74,8 @@ with LVA, which appears on the device page as
 `switch.<satellite>_disable_button_controls` (off by default).
 
 When turned **on** in Home Assistant, the call/hang-up button, volume
-buttons, and mute button all stop sending commands to LVA (and, when
-`VOLUME_CONTROL=pipewire` is set, volume buttons also stop adjusting the
-PipeWire sink directly). When turned **off**, normal button behavior
-resumes immediately.
-
-> **Note:** Unlike the other example peripherals, the mute button on this
-> device is also gated by the lock, since it is a physical button command
-> like any other rather than a dedicated hardware mute switch. If you'd
-> prefer mute to remain functional while locked, that's a small change in
-> `main.py`'s `Telephony.mute` / `Volume.mute` handling.
+buttons, and mute button all stop sending commands to LVA. When turned
+**off**, normal button behavior resumes immediately.
 
 The lock state is persisted by LVA across restarts. On (re)connect, the
 controller reads the current value from the `snapshot` event's
@@ -91,41 +83,45 @@ controller reads the current value from the `snapshot` event's
 
 ---
 
+## Device quirks (as observed on real hardware)
+
+- **State echoes after every LED write.** The device pushes a telephony state
+  packet ~20 ms after any LED write — usually a bare `hook_switch` bit or a
+  zero packet. A bare `hook_switch` is indistinguishable from a real call-button
+  press, so the controller ignores hook-switch-only packets for 1 s after each
+  write it performs.
+- The device is a full USB audio + HID device; the HID control interface is
+  interface 3 (`bInterfaceNumber=3`), which hidapi uses. Interfaces 1/2 are the
+  UAC audio streams and are left to the kernel driver.
+
+---
+
 ## Installation
 
 ### Step 1 — Add udev rule
 
-Run once on the **host**:
+Run once on the **host** (required — without it the controller dies at startup
+with `OSError: open failed`, because userspace needs write access to
+`/dev/bus/usb`):
 
 ```bash
 sudo tee /etc/udev/rules.d/99-jabra.rules << 'EOF'
-SUBSYSTEM=="usb", ATTR{idVendor}=="0b0e", MODE="0666", GROUP="plugdev"
+SUBSYSTEM=="usb", ATTR{idVendor}=="0b0e", MODE="0666"
 EOF
 sudo udevadm control --reload-rules
 sudo udevadm trigger
 ```
 
-Verify the device is visible:
+Verify the device is visible and the rule applied:
 
 ```bash
 lsusb | grep 0b0e
 # Example: Bus 001 Device 007: ID 0b0e:0412 GN Netcom ...
 ```
 
-### Step 2 — Expose PipeWire to the container
+On NixOS, put the same rule in `services.udev.extraRules` instead.
 
-The mute button detection requires PipeWire. Follow the [LVA audio server documentation](https://github.com/OHF-Voice/linux-voice-assistant/blob/main/docs/installation_part1_audioserver.md) to expose the PipeWire socket.
-
-Find your runtime directory:
-
-```bash
-echo $XDG_RUNTIME_DIR
-# Typically: /run/user/1000
-```
-
-Update the volume mounts in `docker-compose.yml` if your path is different from `/run/user/1000`.
-
-### Step 3 — Configure LVA to use the Jabra microphone
+### Step 2 — Configure LVA to use the Jabra microphone
 
 The Jabra Speak 410 enumerates as a standard USB audio device. Pass the device to LVA:
 
@@ -140,42 +136,30 @@ environment:
   - AUDIO_INPUT_DEVICE=Jabra SPEAK 410
 ```
 
-### Step 4 — File structure
+For volume-button support also start LVA with `--enable-volume-hardware-sync 1`
+(see PR #726; when unmerged, the flag is simply not available yet).
 
-```
-Jabra Speak 410/
-├── docker-compose.yml
-└── (no build required — uses pre-built image)
-```
-
-### Step 5 — Start
-
-```bash
-cd jabra_speak_410
-```
+### Step 3 — Start
 
 #### Option A — Run with Docker Compose (recommended)
 
+Use [`compose.yml`](compose.yml) from this repo, then:
+
 ```bash
 docker compose up -d
-```
-
-Check logs:
-
-```bash
 docker compose logs -f
 ```
 
 #### Option B — Run directly with Python
 
 ```bash
-pip install hidapi websocket-client pycaw pycaw[pipewire]
+uv sync
 export LVA_WS_URL=ws://localhost:6055
-export XDG_RUNTIME_DIR=/run/user/1000
-export PULSE_SERVER=unix:/run/user/1000/pulse/native
-python main.py
+uv run main.py
 ```
-To make it persistent across reboots
+
+To make it persistent across reboots:
+
 ```
 mkdir -p ~/.config/systemd/user/
 nano ~/.config/systemd/user/jabra-lva.service
@@ -184,51 +168,43 @@ nano ~/.config/systemd/user/jabra-lva.service
 ```
 [Unit]
 Description=Jabra Speak 410 LVA Controller
-After=network.target pipewire.service
+After=network.target
 
 [Service]
 Type=simple
-WorkingDirectory=%h/linux-voice-assistant/examples/Jabra Speak 410
-ExecStart=%h/linux-voice-assistant/venv/bin/python main.py
+WorkingDirectory=%h/lva-jabra-speak-410
+ExecStart=%h/lva-jabra-speak-410/.venv/bin/python main.py
 Restart=always
 RestartSec=5
-Environment="VOLUME_CONTROL=pipewire"
 Environment="LVA_WS_URL=ws://localhost:6055"
-Environment="XDG_RUNTIME_DIR=/run/user/1000"
-Environment="PULSE_SERVER=unix:/run/user/1000/pulse/native"
 
 [Install]
 WantedBy=default.target
 ```
+
 Enable and start service
+
 ```
 systemctl --user daemon-reload
 systemctl --user enable jabra-lva
 systemctl --user start jabra-lva
 ```
+
 ---
 
 ## Configuration
 
-All options are set via environment variables in `docker-compose.yml`:
-
 | Variable | Default | Description |
 |---|---|---|
-| `LVA_WS_URL` | `ws://localhost:6055` | LVA peripheral API WebSocket URL |
-| `XDG_RUNTIME_DIR` | `/run/user/1000` | PipeWire runtime directory (must match volume mount) |
-| `PULSE_SERVER` | `unix:/run/user/1000/pulse/native` | PulseAudio / PipeWire-Pulse socket path |
-| `PW_SINK` | `@DEFAULT_SINK@` | PipeWire sink for volume control |
-| `VOLUME_CONTROL` | *(unset)* | Volume button mode — see below |
+| `LVA_WS_URL` | `ws://127.0.0.1:6055` | LVA peripheral API WebSocket URL |
 
-### Volume control modes
+That's all. No volume or sound-server configuration — LVA owns the sink
+volume when `--enable-volume-hardware-sync 1` is set on the LVA side.
 
-| Value | Behaviour |
-|---|---|
-| `pipewire` | Adjusts PipeWire sink volume directly via `wpctl` on each button press |
-| `lva` | Sends `volume_up` / `volume_down` commands to LVA |
-| *(unset)* | Volume button presses are ignored |
-
-> **Warning:** Do not use `VOLUME_CONTROL=lva` if your host OS is also processing HID volume events from the Jabra — this will result in double volume changes.
+If LVA runs on a different machine, set `LVA_WS_URL=ws://<lva-host>:6055` and
+start LVA with `PERIPHERAL_HOST=0.0.0.0` (the peripheral API binds to
+localhost by default and has no authentication — only expose it on a trusted
+network).
 
 ---
 
@@ -237,16 +213,13 @@ All options are set via environment variables in `docker-compose.yml`:
 | Component | Driver needed | How |
 |---|---|---|
 | Jabra HID (LEDs + buttons) | udev rule | `99-jabra.rules` on host |
-| Microphone (USB audio) | **None** | Enumerates as USB audio device automatically |
-| Mute detection | PipeWire socket | Expose `$XDG_RUNTIME_DIR` to container |
+| Microphone + speaker (USB audio) | **None** | Enumerates as a USB audio device automatically |
 
 ---
 
 ## Known limitations
 
-**Mute button detection** requires PipeWire to be exposed to the container. Without it, the mute button will not work. This is a firmware limitation of the Jabra Speak 410 — the device does not report the mute button state over HID unless it believes it is in an active call.
-
-**Volume button exclusivity** — `hidapi` takes full ownership of the USB HID interface. External tools that rely on HID volume events (such as `alsa_volume_from_usb_hid`) will not function while this container is running.
+**Mute button detection** only works while the device thinks it is in a call — the firmware does not report mute presses when idle, and there is no known workaround short of custom firmware.
 
 **LED pattern constraints** — The Jabra Speak 410 firmware enforces a telephony state machine. LED patterns are limited to what the device's HID protocol supports; custom animations or per-pixel colour control are not possible.
 
@@ -257,21 +230,26 @@ All options are set via environment variables in `docker-compose.yml`:
 ### Device not found at startup
 
 1. Confirm `lsusb | grep 0b0e` shows the device.
-2. Check the udev rule is applied: `ls -la /dev/bus/usb/<bus>/<device>` should show group `plugdev` with mode `0666`.
-3. Restart the container after plugging in the device.
+2. Check the udev rule is applied: `ls -l /dev/bus/usb/<bus>/<device>` should show mode `0666`.
+3. The controller reopens the device automatically on hot-plug; a restart is not required after replugging.
 
-### Mute button has no effect
+### `OSError: open failed` in the logs
 
-1. Confirm the PipeWire socket volume mount is correct and the path exists on the host: `ls $XDG_RUNTIME_DIR/pipewire-0`.
-2. Run with debug logging and look for `pw-record not found` — this means `wireplumber` is not installed in the container. The pre-built image includes it.
-3. Check that `XDG_RUNTIME_DIR` in the container environment matches the volume mount path.
-
-### Double volume changes
-
-Set `VOLUME_CONTROL` to `pipewire` instead of `lva`, or leave it unset. The `lva` mode conflicts with OS-level HID volume processing.
+The udev rule is missing or not applied. Re-run Step 1 and replug.
 
 ### LVA not reachable
 
-1. Confirm LVA is running and port 6055 is open: `nc -zv localhost 6055`.
+1. Confirm LVA is running and port 6055 is open: `nc -zv <lva-host> 6055`.
 2. With `network_mode: host`, `localhost` resolves to the host itself.
-3. If LVA is on a different machine, change `LVA_WS_URL` to its IP address.
+3. If LVA is on a different machine, change `LVA_WS_URL` to its address and
+   start LVA with `PERIPHERAL_HOST=0.0.0.0`.
+
+### Buttons do nothing / fire twice
+
+Check the logs for `ignored hook_switch state echo` lines. The device echoes
+state after LED writes; if genuine presses are being swallowed, they are
+happening within 1 s of an LED change — see device quirks above.
+
+### Testing without a live LVA
+
+Use [`dev/mock_lva.py`](dev/mock_lva.py) — see README.md.
