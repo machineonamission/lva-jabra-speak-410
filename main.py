@@ -104,7 +104,9 @@ class LVAEvent(str, Enum):
     """Events broadcast from LVA to peripheral clients."""
 
     WAKE_WORD_DETECTED = "wake_word_detected"
+    STT_TEXT = "stt_text"
     LISTENING = "listening"
+    TTS_TEXT = "tts_text"
     THINKING = "thinking"
     TTS_SPEAKING = "tts_speaking"
     TTS_FINISHED = "tts_finished"
