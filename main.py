@@ -37,9 +37,19 @@ def find_device_paths() -> list[bytes]:
     return [d["path"] for d in hid.enumerate(JABRA_VENDOR, JABRA_PRODUCT)]
 
 
-device_paths = find_device_paths()
-if not device_paths:
-    raise Exception(f"no Jabra Speak 410 ({JABRA_VENDOR:#x}:{JABRA_PRODUCT:#x}) found")
+def wait_for_device_paths() -> list[bytes]:
+    """Block until a Speak 410 appears; the container waits quietly instead
+    of crash-looping on a box the device is unplugged from."""
+    paths = find_device_paths()
+    if paths:
+        return paths
+    log(f"waiting for Jabra {JABRA_VENDOR:#x}:{JABRA_PRODUCT:#x}…")
+    while not (paths := find_device_paths()):
+        time.sleep(5)
+    return paths
+
+
+device_paths = wait_for_device_paths()
 for path in device_paths:
     log(f"found Jabra at {path.decode()}")
 
