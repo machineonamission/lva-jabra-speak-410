@@ -2,3 +2,4 @@
 .idea
 .backups
 __pycache__/
+.vscode
